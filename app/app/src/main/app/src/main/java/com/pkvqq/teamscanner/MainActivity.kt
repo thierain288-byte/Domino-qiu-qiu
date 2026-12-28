@@ -51,6 +51,11 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+import android.content.pm.PackageManager
+import android.Manifest
+import androidx.core.content.ContextCompat
+import androidx.core.app.ActivityCompat
+
 class MainActivity : AppCompatActivity() {
 
     private lateinit var etServer: EditText
@@ -77,11 +82,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra("roomCode", room)
                 putExtra("slot", slot)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
+            ContextCompat.startForegroundService(this, intent)
             tvStatus.text = "Aktif di kamar $room sebagai ${slot.uppercase()} — buka meja PKV Domino QQ."
             moveTaskToBack(true)
         } else {
@@ -207,6 +208,12 @@ class MainActivity : AppCompatActivity() {
         box.addView(tvStatus)
         root.addView(box)
         setContentView(root)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 201)
+        }
     }
 
     private fun selectedSlot(): String {
@@ -502,6 +509,7 @@ class QqScanService : Service() {
     private var coinParams: WindowManager.LayoutParams? = null
 
     private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
@@ -519,12 +527,20 @@ class QqScanService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_START) {
             serverUrl = intent.getStringExtra("serverUrl") ?: serverUrl
             roomCode = intent.getStringExtra("roomCode") ?: roomCode
             slot = intent.getStringExtra("slot") ?: slot
-            startForegroundCompat()
+            try {
+                startForegroundCompat()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Gagal start layanan: ${e.message}", Toast.LENGTH_LONG).show()
+                stopSelf()
+                return START_NOT_STICKY
+            }
 
             val resultCode = intent.getIntExtra("resultCode", Activity.RESULT_CANCELED)
             val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -534,11 +550,16 @@ class QqScanService : Service() {
                 intent.getParcelableExtra("data")
             }
             if (resultCode == Activity.RESULT_OK && data != null) {
-                setupProjection(resultCode, data)
                 setupOverlay()
-                running = true
-                scheduleScanLoop()
-                schedulePollLoop()
+                val ok = setupProjection(resultCode, data)
+                if (ok) {
+                    running = true
+                    scheduleScanLoop()
+                    schedulePollLoop()
+                } else {
+                    running = false
+                    Toast.makeText(this, "Gagal mulai rekam layar. Ulangi tombol 2.", Toast.LENGTH_LONG).show()
+                }
             }
         }
         return START_NOT_STICKY
@@ -554,6 +575,7 @@ class QqScanService : Service() {
                 .setContentTitle("PKV QQ 4vs2 · ${slot.uppercase()} ($roomCode)")
                 .setContentText("Membaca kartu domino secara lokal...")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
                 .build()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(1099, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -563,33 +585,56 @@ class QqScanService : Service() {
         }
     }
 
-    private fun setupProjection(resultCode: Int, data: Intent) {
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = mpm.getMediaProjection(resultCode, data)
+    private fun setupProjection(resultCode: Int, data: Intent): Boolean {
+        return try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val mp = mpm.getMediaProjection(resultCode, data) ?: return false
+            projection = mp
 
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
-        val scale = min(1f, 720f / max(dm.widthPixels, 1))
-        val cw = max(360, (dm.widthPixels * scale).toInt())
-        val ch = max(640, (dm.heightPixels * scale).toInt())
+            // REQUIRED on Android 14+ (targetSdk 34): register callback BEFORE createVirtualDisplay!
+            val cb = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    mainHandler.post {
+                        running = false
+                        stopSelf()
+                    }
+                }
+            }
+            projectionCallback = cb
+            mp.registerCallback(cb, mainHandler)
 
-        imageReader?.close()
-        imageReader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 2)
-        virtualDisplay?.release()
-        virtualDisplay = projection?.createVirtualDisplay(
-            "PkvQqCap",
-            cw,
-            ch,
-            dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface,
-            null,
-            mainHandler
-        )
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
+            val scale = min(1f, 720f / max(dm.widthPixels, 1))
+            val cw = max(360, (dm.widthPixels * scale).toInt())
+            val ch = max(640, (dm.heightPixels * scale).toInt())
+
+            imageReader?.close()
+            imageReader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 2)
+            virtualDisplay?.release()
+            virtualDisplay = mp.createVirtualDisplay(
+                "PkvQqCap",
+                cw,
+                ch,
+                dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader!!.surface,
+                null,
+                mainHandler
+            )
+            true
+        } catch (e: Exception) {
+            Toast.makeText(this, "Error rekam layar: ${e.message}", Toast.LENGTH_LONG).show()
+            false
+        }
     }
 
     private fun setupOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Izin koin mengambang belum aktif!", Toast.LENGTH_LONG).show()
+            return
+        }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         removeOverlay()
 
@@ -609,18 +654,18 @@ class QqScanService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#0F172A"))
-                setStroke(4, Color.parseColor("#10B981"))
+                setStroke(dp(2), Color.parseColor("#10B981"))
             }
         }
 
         val cp = WindowManager.LayoutParams(
-            150, 150, type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            dp(58), dp(58), type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 300
+            x = dp(12)
+            y = dp(120)
         }
         coinParams = cp
 
@@ -644,7 +689,7 @@ class QqScanService : Service() {
                     if (abs(dx) > 8 || abs(dy) > 8) moved = true
                     cp.x = startX + dx
                     cp.y = startY + dy
-                    windowManager?.updateViewLayout(coinView, cp)
+                    try { windowManager?.updateViewLayout(coinView, cp) } catch (_: Exception) {}
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -655,12 +700,16 @@ class QqScanService : Service() {
             }
         }
 
-        windowManager?.addView(coinView, cp)
+        try {
+            windowManager?.addView(coinView, cp)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal tampilkan koin: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun togglePanel() {
         if (panelView != null) {
-            windowManager?.removeView(panelView)
+            try { windowManager?.removeView(panelView) } catch (_: Exception) {}
             panelView = null
             tvPanelBody = null
             return
@@ -674,11 +723,11 @@ class QqScanService : Service() {
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 20, 24, 20)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#E60B1310"))
-                setStroke(3, Color.parseColor("#10B981"))
-                cornerRadius = 24f
+                setStroke(dp(2), Color.parseColor("#10B981"))
+                cornerRadius = dp(12).toFloat()
             }
         }
         val header = TextView(this).apply {
@@ -691,7 +740,7 @@ class QqScanService : Service() {
             text = lastDetailText
             textSize = 12f
             setTextColor(Color.WHITE)
-            setPadding(0, 10, 0, 14)
+            setPadding(0, dp(5), 0, dp(8))
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val btnReset = Button(this).apply {
@@ -699,7 +748,7 @@ class QqScanService : Service() {
             textSize = 11f
             isAllCaps = false
             setTextColor(Color.WHITE)
-            background = GradientDrawable().apply { setColor(Color.parseColor("#B91C1C")); cornerRadius = 14f }
+            background = GradientDrawable().apply { setColor(Color.parseColor("#B91C1C")); cornerRadius = dp(7).toFloat() }
             setOnClickListener {
                 lastSentSig = ""
                 io.execute { postAction(JSONObject().put("type", "room:reset")) }
@@ -710,26 +759,32 @@ class QqScanService : Service() {
             textSize = 11f
             isAllCaps = false
             setTextColor(Color.WHITE)
-            background = GradientDrawable().apply { setColor(Color.parseColor("#334155")); cornerRadius = 14f }
+            background = GradientDrawable().apply { setColor(Color.parseColor("#334155")); cornerRadius = dp(7).toFloat() }
             setOnClickListener { togglePanel() }
         }
-        row.addView(btnReset, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 8 })
-        row.addView(btnClose, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = 8 })
+        row.addView(btnReset, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) })
+        row.addView(btnClose, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) })
         box.addView(header)
         box.addView(tvPanelBody)
         box.addView(row)
 
         val pp = WindowManager.LayoutParams(
-            560, WindowManager.LayoutParams.WRAP_CONTENT, type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            dp(250), WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 470
+            x = dp(12)
+            y = (coinParams?.y ?: dp(120)) + dp(66)
         }
         panelView = box
-        windowManager?.addView(box, pp)
+        try {
+            windowManager?.addView(box, pp)
+        } catch (e: Exception) {
+            panelView = null
+            tvPanelBody = null
+            Toast.makeText(this, "Gagal buka panel: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun scheduleScanLoop() {
@@ -926,7 +981,7 @@ class QqScanService : Service() {
             coinView?.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor(bgHex))
-                setStroke(4, Color.parseColor(strokeHex))
+                setStroke(dp(2), Color.parseColor(strokeHex))
             }
         }
     }
@@ -942,9 +997,14 @@ class QqScanService : Service() {
     override fun onDestroy() {
         running = false
         removeOverlay()
-        virtualDisplay?.release()
-        imageReader?.close()
-        projection?.stop()
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        try { imageReader?.close() } catch (_: Exception) {}
+        val cb = projectionCallback
+        if (cb != null) {
+            try { projection?.unregisterCallback(cb) } catch (_: Exception) {}
+            projectionCallback = null
+        }
+        try { projection?.stop() } catch (_: Exception) {}
         io.shutdownNow()
         scanner.shutdownNow()
         super.onDestroy()
